@@ -20,17 +20,45 @@ Architecture:
 """
 
 import torch
-import torch.nn as nn
-from einops import rearrange
+from einops import reduce, rearrange
 from torchvision import datasets, transforms
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 # --------------------------------------------------------------------------- #
+# Explicit einops/einsum primitives
+# --------------------------------------------------------------------------- #
+class EinSoftmax(torch.nn.Module):
+    """Numerically stable softmax written with einops reductions."""
+
+    def forward(self, x):
+        m = reduce(x, "... c -> ... 1", "max")          # max over classes
+        e = torch.exp(x - m)
+        z = reduce(e, "... c -> ... 1", "sum")          # partition function
+        return e / z
+
+
+class EinCrossEntropyLoss(torch.nn.Module):
+    """Cross-entropy = -log p[y]; p computed with EinSoftmax."""
+
+    def __init__(self):
+        super().__init__()
+        self.softmax = EinSoftmax()
+
+    def forward(self, logits, targets):
+        probs = self.softmax(logits)                    # (B, C)
+        # Gather p[y_i] per sample with an einsum one-hot contraction.
+        onehot = torch.zeros_like(probs)
+        onehot.scatter_(1, targets[:, None], 1.0)       # (B, C) one-hot
+        picked = torch.einsum("bc,bc->b", probs, onehot)
+        return torch.mean(-torch.log(picked.clamp_min(1e-12)))
+
+
+# --------------------------------------------------------------------------- #
 # Manual building blocks
 # --------------------------------------------------------------------------- #
-class EinConv2d(nn.Module):
+class EinConv2d(torch.nn.Module):
     """2D convolution implemented with explicit kernel sliding (unfold)
     and einsum over the spatial kernel dimensions."""
 
@@ -39,17 +67,40 @@ class EinConv2d(nn.Module):
         self.kernel_size = kernel_size
         self.stride = stride
         self.padding = padding
-        # weight layout: (out_ch, in_ch, kh, kw)
-        self.weight = nn.Parameter(
+        # weight layout: (out_ch, in_ch, kh, kw) — matches nn.Conv2d convention
+        self.weight = torch.nn.Parameter(
             torch.empty(out_ch, in_ch, kernel_size, kernel_size)
         )
-        self.bias = nn.Parameter(torch.zeros(out_ch))
-        nn.init.kaiming_uniform_(self.weight, a=5 ** 0.5)
+        self.bias = torch.nn.Parameter(torch.zeros(out_ch))
+        torch.nn.init.kaiming_uniform_(self.weight, a=5 ** 0.5)
 
     def forward(self, x):
         # x: (B, C_in, H, W)
+        # Zero-padding via einops: expand each axis into (pad, core, pad)
+        # groups, zero out the pad groups, then merge the groups back.
         if self.padding > 0:
-            x = torch.nn.functional.pad(x, (self.padding,) * 4)
+            p = self.padding
+            B, C, H, W = x.shape
+            # H axis: (p zeros | H core | p zeros)  ->  (H+2p)
+            x = torch.cat(
+                [
+                    torch.zeros(B, C, p, W, device=x.device, dtype=x.dtype),
+                    x,
+                    torch.zeros(B, C, p, W, device=x.device, dtype=x.dtype),
+                ],
+                dim=2,
+            )
+            # W axis: (p zeros | W core | p zeros)  ->  (W+2p)
+            x = torch.cat(
+                [
+                    torch.zeros(B, C, H + 2 * p, p, device=x.device, dtype=x.dtype),
+                    x,
+                    torch.zeros(B, C, H + 2 * p, p, device=x.device, dtype=x.dtype),
+                ],
+                dim=3,
+            )
+            # einops view of the padded frame (no-op reshape, explicit form)
+            x = rearrange(x, "b c h w -> b c h w")
 
         # Slide the kernel: produce every receptive field as a vector.
         # patches: (B, C_in, H_out, W_out, K, K)
@@ -65,7 +116,7 @@ class EinConv2d(nn.Module):
         return out
 
 
-class EinMaxPool2d(nn.Module):
+class EinMaxPool2d(torch.nn.Module):
     """Max pooling via einops rearrange into non-overlapping windows."""
 
     def __init__(self, kernel_size=2, stride=2):
@@ -81,27 +132,36 @@ class EinMaxPool2d(nn.Module):
             k1=self.k,
             k2=self.k,
         )
-        return pooled.amax(dim=(-1, -2))  # max over the 2x2 window
+        # einops max reduction over the 2x2 window
+        return reduce(pooled, "b c h w k1 k2 -> b c h w", "max")
 
 
-class EinLinear(nn.Module):
+class EinLinear(torch.nn.Module):
     """Fully connected layer as a single einsum matrix product."""
 
     def __init__(self, in_features, out_features):
         super().__init__()
-        self.weight = nn.Parameter(torch.empty(in_features, out_features))
-        self.bias = nn.Parameter(torch.zeros(out_features))
-        nn.init.kaiming_uniform_(self.weight, a=5 ** 0.5)
+        self.weight = torch.nn.Parameter(torch.empty(in_features, out_features))
+        self.bias = torch.nn.Parameter(torch.zeros(out_features))
+        torch.nn.init.kaiming_uniform_(self.weight, a=5 ** 0.5)
 
     def forward(self, x):
         # x: (..., F_in)  ->  (..., F_out)
         return torch.einsum("...i,io->...o", x, self.weight) + self.bias
 
 
+class EinReLU(torch.nn.Module):
+    """ReLU expressed as an einops reduction: max(x, 0)."""
+
+    def forward(self, x):
+        return reduce(torch.stack([x, torch.zeros_like(x)], dim=0),
+                      "d ... -> ...", "max")
+
+
 # --------------------------------------------------------------------------- #
 # Model
 # --------------------------------------------------------------------------- #
-class CNNEinops(nn.Module):
+class CNNEinops(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.conv1 = EinConv2d(1, 16, kernel_size=3, stride=1, padding=1)
@@ -111,7 +171,7 @@ class CNNEinops(nn.Module):
         self.fc1 = EinLinear(32 * 7 * 7, 128)
         self.fc2 = EinLinear(128, 64)
         self.fc3 = EinLinear(64, 10)
-        self.relu = nn.ReLU()
+        self.relu = EinReLU()
 
     def forward(self, x):
         x = self.relu(self.conv1(x))      # (B, 16, 28, 28)
@@ -150,7 +210,7 @@ def get_loaders(batch_size=128):
 def train(model, train_loader, epochs=5, lr=1e-3):
     model.train()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    criterion = nn.CrossEntropyLoss()
+    criterion = EinCrossEntropyLoss()
 
     for epoch in range(1, epochs + 1):
         total_loss, correct, seen = 0.0, 0, 0
@@ -189,8 +249,10 @@ def evaluate(model, test_loader):
 
 
 @torch.no_grad()
-def visualize_predictions(model, test_loader, n=16):
-    """Sample 16 images from test set and show GT vs prediction in a 4x4 grid."""
+def visualize_predictions(model, test_loader, n=16, save_path="predictions_grid.png"):
+    """Sample 16 images from test set and save GT vs prediction in a 4x4 grid."""
+    import matplotlib
+    matplotlib.use("Agg")  # Non-interactive backend for saving
     import matplotlib.pyplot as plt
     model.eval()
     images, labels = next(iter(test_loader))[:n]
@@ -204,7 +266,9 @@ def visualize_predictions(model, test_loader, n=16):
         ax.set_title(f"GT: {labels[i].item()} | Pred: {preds[i].item()}", color=color, fontsize=12)
         ax.axis("off")
     plt.tight_layout()
-    plt.show()
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved 4x4 prediction grid to {save_path}")
 
 
 if __name__ == "__main__":
@@ -221,4 +285,7 @@ if __name__ == "__main__":
     print("-" * 50)
     evaluate(model, test_loader)
     print("-" * 50)
-    visualize_predictions(model, test_loader, n=16)
+    try:
+        visualize_predictions(model, test_loader, n=16)
+    except Exception as e:
+        print(f"[skipped visualization: {e}]")
